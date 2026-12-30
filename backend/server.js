@@ -1,83 +1,121 @@
+
 const express = require('express');
-const { MongoClient } = require('mongodb');
+const { MongoClient, ObjectId } = require('mongodb');
 const cors = require('cors');
+
 require('dotenv').config();
 
 const app = express();
-const PORT = process.env.PORT || 5000;
 
-app.use(cors());
+app.use(cors({
+  origin: [
+    'http://localhost:3000',
+    process.env.FRONTEND_URL
+  ].filter(Boolean)
+}));
+
 app.use(express.json());
 
-console.log('MongoDB URI:', process.env.MONGODB_URI ? 'Set' : 'Not set');
-console.log('Full URI value:', process.env.MONGODB_URI);
-console.log('Build timestamp:', new Date().toISOString());
-
+let client;
 let db;
+let connectionPromise;
 
-// Connect to MongoDB
 const connectDB = async () => {
   if (db) return db;
-  
-  try {
-    const client = new MongoClient(process.env.MONGODB_URI || 'mongodb://localhost:27017/taskmanager');
-    
-    await client.connect();
-    db = client.db('taskmanager');
-    console.log('MongoDB connected');
-    return db;
-  } catch (error) {
-    console.error('MongoDB connection error:', error);
-    throw error;
+
+  if (!process.env.MONGODB_URI) {
+    throw new Error('MONGODB_URI is not configured');
   }
+
+  if (!connectionPromise) {
+    connectionPromise = (async () => {
+      client = new MongoClient(process.env.MONGODB_URI);
+      await client.connect();
+      db = client.db('taskmanager');
+      console.log('MongoDB connected');
+      return db;
+    })().catch(error => {
+      connectionPromise = null;
+      client = null;
+      throw error;
+    });
+  }
+
+  return connectionPromise;
 };
 
-// Health check endpoint
-app.get('/api/health', (req, res) => {
-  res.json({ 
-    status: 'OK',
-    timestamp: new Date().toISOString(),
-    env: process.env.MONGODB_URI ? 'Set' : 'Not set',
-    envValue: process.env.MONGODB_URI ? '***masked***' : 'null'
-  });
+const getObjectId = (id) => {
+  if (!ObjectId.isValid(id) || String(new ObjectId(id)) !== id) {
+    return null;
+  }
+  return new ObjectId(id);
+};
+
+// Health check
+app.get('/api/health', async (req, res) => {
+  try {
+    await connectDB();
+    res.json({
+      status: 'OK',
+      database: 'connected',
+      timestamp: new Date().toISOString()
+    });
+  } catch (error) {
+    console.error('Health check failed:', error.message);
+    res.status(500).json({
+      status: 'ERROR',
+      database: 'disconnected'
+    });
+  }
 });
 
-// Routes
+// Get all tasks
 app.get('/api/tasks', async (req, res) => {
   try {
     const database = await connectDB();
-    const tasks = await database.collection('tasks').find({}).sort({ createdAt: -1 }).toArray();
+    const tasks = await database.collection('tasks')
+      .find({})
+      .sort({ createdAt: -1 })
+      .toArray();
+
     res.json(tasks);
   } catch (error) {
-    console.error('Error fetching tasks:', error);
-    res.status(500).json({ message: 'Error fetching tasks', error: error.message });
+    console.error('Fetch tasks failed:', error.message);
+    res.status(500).json({ message: 'Error fetching tasks' });
   }
 });
 
+// Get one task
 app.get('/api/tasks/:id', async (req, res) => {
   try {
+    const id = getObjectId(req.params.id);
+    if (!id) return res.status(400).json({ message: 'Invalid task ID' });
+
     const database = await connectDB();
-    const task = await database.collection('tasks').findOne({ _id: req.params.id });
-    
-    if (!task) {
-      return res.status(404).json({ message: 'Task not found' });
-    }
+    const task = await database.collection('tasks').findOne({ _id: id });
+
+    if (!task) return res.status(404).json({ message: 'Task not found' });
+
     res.json(task);
   } catch (error) {
-    console.error('Error fetching task:', error);
-    res.status(500).json({ message: 'Error fetching task', error: error.message });
+    console.error('Fetch task failed:', error.message);
+    res.status(500).json({ message: 'Error fetching task' });
   }
 });
 
+// Create task
 app.post('/api/tasks', async (req, res) => {
   try {
     const { title, description } = req.body;
-    
+
     if (!title || !description) {
-      return res.status(400).json({ message: 'Title and description are required' });
+      return res.status(400).json({
+        message: 'Title and description are required'
+      });
     }
-    
+
     const database = await connectDB();
+
     const task = {
       title,
       description,
@@ -85,66 +123,89 @@ app.post('/api/tasks', async (req, res) => {
       createdAt: new Date(),
       updatedAt: new Date()
     };
-    
+
     const result = await database.collection('tasks').insertOne(task);
     task._id = result.insertedId;
-    
+
     res.status(201).json(task);
   } catch (error) {
-    console.error('Error creating task:', error);
-    res.status(500).json({ message: 'Error creating task', error: error.message });
+    console.error('Create task failed:', error.message);
+    res.status(500).json({ message: 'Error creating task' });
   }
 });
 
+// Update task
 app.put('/api/tasks/:id', async (req, res) => {
   try {
+    const id = getObjectId(req.params.id);
+    if (!id) return res.status(400).json({ message: 'Invalid task ID' });
+
     const { title, description, status } = req.body;
-    
+
     if (!title || !description) {
-      return res.status(400).json({ message: 'Title and description are required' });
+      return res.status(400).json({
+        message: 'Title and description are required'
+      });
     }
-    
+
+    const allowedStatuses = ['pending', 'in-progress', 'completed'];
+
+    if (status && !allowedStatuses.includes(status)) {
+      return res.status(400).json({ message: 'Invalid status' });
+    }
+
     const database = await connectDB();
-    const updateData = {
-      title,
-      description,
-      status: status || 'pending',
-      updatedAt: new Date()
-    };
-    
+
     const result = await database.collection('tasks').updateOne(
-      { _id: req.params.id },
-      { $set: updateData }
+      { _id: id },
+      {
+        $set: {
+          title,
+          description,
+          status: status || 'pending',
+          updatedAt: new Date()
+        }
+      }
     );
-    
-    if (result.matchedCount === 0) {
+
+    if (!result.matchedCount) {
       return res.status(404).json({ message: 'Task not found' });
     }
-    
-    const updatedTask = await database.collection('tasks').findOne({ _id: req.params.id });
+
+    const updatedTask = await database.collection('tasks').findOne({ _id: id });
     res.json(updatedTask);
   } catch (error) {
-    console.error('Error updating task:', error);
-    res.status(500).json({ message: 'Error updating task', error: error.message });
+    console.error('Update task failed:', error.message);
+    res.status(500).json({ message: 'Error updating task' });
   }
 });
 
+// Delete task
 app.delete('/api/tasks/:id', async (req, res) => {
   try {
+    const id = getObjectId(req.params.id);
+    if (!id) return res.status(400).json({ message: 'Invalid task ID' });
+
     const database = await connectDB();
-    const result = await database.collection('tasks').deleteOne({ _id: req.params.id });
-    
-    if (result.deletedCount === 0) {
+    const result = await database.collection('tasks').deleteOne({ _id: id });
+
+    if (!result.deletedCount) {
       return res.status(404).json({ message: 'Task not found' });
     }
-    
+
     res.json({ message: 'Task deleted successfully' });
   } catch (error) {
-    console.error('Error deleting task:', error);
-    res.status(500).json({ message: 'Error deleting task', error: error.message });
+    console.error('Delete task failed:', error.message);
+    res.status(500).json({ message: 'Error deleting task' });
   }
 });
 
-app.listen(PORT, () => {
-  console.log(`Server running on port ${PORT}`);
-});
+// Local development only
+if (require.main === module) {
+  const PORT = process.env.PORT || 5000;
+  app.listen(PORT, () => {
+    console.log(`Server running on port ${PORT}`);
+  });
+}
+
+module.exports = app;
